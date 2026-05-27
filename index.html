@@ -1,0 +1,805 @@
+<!DOCTYPE html>
+<html lang="en" class="h-full bg-slate-950 text-slate-100">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PH IMEI Core Pro - High-Speed Stream Engine</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap');
+        
+        body {
+            font-family: 'Plus Jakarta Sans', sans-serif;
+        }
+        .mono {
+            font-family: 'Fira Code', monospace;
+        }
+        /* Custom scrollbar */
+        ::-webkit-scrollbar {
+            width: 6px;
+            height: 6px;
+        }
+        ::-webkit-scrollbar-track {
+            background: #020617;
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #1e293b;
+            border-radius: 4px;
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: #334155;
+        }
+    </style>
+</head>
+<body class="h-full selection:bg-blue-600 selection:text-white">
+
+    <!-- React App Root Mount -->
+    <div id="root" class="min-h-full flex flex-col justify-between"></div>
+
+    <!-- React and Babel Standalone CDNs -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <!-- Inline Web Worker Definition via Script Injection -->
+    <script id="imei-worker" type="javascript/worker">
+        self.onmessage = function(e) {
+            const { action, tac, quantity, method, startSerial, chunkSize } = e.data;
+            
+            function getLuhnDigit(imei14) {
+                let sum = 0;
+                for (let i = 0; i < 14; i++) {
+                    let d = parseInt(imei14.charAt(i), 10);
+                    if (i % 2 !== 0) {
+                        d = d * 2;
+                        if (d > 9) d -= 9;
+                    }
+                    sum += d;
+                }
+                return (10 - (sum % 10)) % 10;
+            }
+
+            if (action === 'generate') {
+                let generatedCount = 0;
+                let baseSerial = parseInt(startSerial || '100000', 10);
+                const sizeOfChunk = chunkSize || 50000;
+
+                while (generatedCount < quantity) {
+                    const currentBatchSize = Math.min(sizeOfChunk, quantity - generatedCount);
+                    const chunkBuffer = [];
+
+                    for (let i = 0; i < currentBatchSize; i++) {
+                        let serialStr = '';
+                        if (method === 'random') {
+                            serialStr = Math.floor(100000 + Math.random() * 900000).toString();
+                        } else {
+                            const currentNum = baseSerial + generatedCount + i;
+                            serialStr = (currentNum % 1000000).toString().padStart(6, '0');
+                        }
+                        const imei14 = tac + serialStr;
+                        const checkDigit = getLuhnDigit(imei14);
+                        chunkBuffer.push(imei14 + checkDigit);
+                    }
+
+                    generatedCount += currentBatchSize;
+                    
+                    // Post micro-batch results back instantly to prevent memory pooling
+                    self.postMessage({
+                        status: 'progress',
+                        chunk: chunkBuffer,
+                        progress: (generatedCount / quantity) * 100,
+                        isDone: generatedCount === quantity
+                    });
+                }
+            }
+        };
+    </script>
+
+    <!-- Primary Application JavaScript Logics -->
+    <script type="text/babel">
+        const { useState, useEffect, useRef, useMemo } = React;
+
+        const DEVICE_PRESETS = [
+            {
+                id: 'globe_rain_101',
+                name: 'Globe At Home Rain 101 5G',
+                brand: 'Globe Telecom',
+                color: 'from-blue-600 to-cyan-500',
+                accentColor: 'text-cyan-400',
+                borderColor: 'border-cyan-500/20',
+                hoverColor: 'hover:border-cyan-500/60',
+                platform: 'MediaTek T750 Custom NR',
+                defaultTacs: ['86381105', '86121405', '86443499']
+            },
+            {
+                id: 'smart_wifi',
+                name: 'Smart Premium Wifi LTE',
+                brand: 'Smart Wifi',
+                color: 'from-green-600 to-emerald-500',
+                accentColor: 'text-emerald-400',
+                borderColor: 'border-emerald-500/20',
+                hoverColor: 'hover:border-emerald-500/60',
+                platform: 'Qualcomm Snapdragon X55',
+                defaultTacs: ['35438659', '35438618', '35282509']
+            },
+            {
+                id: 'smart_bro_wifi',
+                name: 'Smart Bro Broadband Wifi',
+                brand: 'Smart Bro',
+                color: 'from-emerald-600 to-teal-500',
+                accentColor: 'text-teal-400',
+                borderColor: 'border-teal-500/20',
+                hoverColor: 'hover:border-teal-500/60',
+                platform: 'Boosteven CAT6 / Tozed M60',
+                defaultTacs: ['35438667', '35438634', '35438673']
+            },
+            {
+                id: 'dito_home_wifi',
+                name: 'Dito High-Speed Home Wifi',
+                brand: 'Dito Telecommunity',
+                color: 'from-red-600 to-pink-500',
+                accentColor: 'text-pink-400',
+                borderColor: 'border-pink-500/20',
+                hoverColor: 'hover:border-pink-500/60',
+                platform: 'FiberHome / ZTE Dual-Mode 5G',
+                defaultTacs: ['86483504', '86711804', '35898811']
+            },
+            {
+                id: 'gomo_wifi',
+                name: 'Gomo Unstoppable Wifi Router',
+                brand: 'GOMO PH',
+                color: 'from-yellow-500 to-amber-500',
+                accentColor: 'text-amber-400',
+                borderColor: 'border-amber-500/20',
+                hoverColor: 'hover:border-amber-500/60',
+                platform: 'ZLT S10G High Performance LTE',
+                defaultTacs: ['86443442', '86518104', '86278804']
+            },
+            {
+                id: 'custom_tac',
+                name: 'Enterprise Custom TAC',
+                brand: 'Manual Block',
+                color: 'from-slate-600 to-slate-400',
+                accentColor: 'text-slate-300',
+                borderColor: 'border-slate-500/20',
+                hoverColor: 'hover:border-slate-500/60',
+                platform: 'Custom Logic Overrides',
+                defaultTacs: ['35999999']
+            }
+        ];
+
+        const TAC_DIRECTORY = [
+            { tac: '86381105', device: 'Globe Rain 101 5G Router', platform: '5G CPE' },
+            { tac: '86121405', device: 'Globe Broadband Pro v2', platform: '5G Hub' },
+            { tac: '35438667', device: 'Smart Bro Boosteven FX-ID3', platform: '4G LTE Advanced' },
+            { tac: '86483504', device: 'Dito Home Router (FiberHome)', platform: '4G LTE CPE' },
+            { tac: '86711804', device: 'Dito 5G Premium MC801A', platform: 'High-Tier 5G' },
+            { tac: '86443442', device: 'Gomo ZLT S10G Pocket System', platform: 'Mobile Hotspot' }
+        ];
+
+        function App() {
+            const [activeTab, setActiveTab] = useState('generator');
+            const [selectedPreset, setSelectedPreset] = useState(DEVICE_PRESETS[0]);
+            const [selectedTac, setSelectedTac] = useState(DEVICE_PRESETS[0].defaultTacs[0]);
+            const [customTacInput, setCustomTacInput] = useState('35888888');
+            const [genQuantity, setGenQuantity] = useState(1000);
+            const [genMethod, setGenMethod] = useState('random');
+            const [startSerial, setStartSerial] = useState('100000');
+            const [outputFormat, setOutputFormat] = useState('list');
+
+            // High Performance Pipeline Preview & State Management
+            const [previewList, setPreviewList] = useState([]);
+            const [isWorkerActive, setIsWorkerActive] = useState(false);
+            const [workerProgress, setWorkerProgress] = useState(0);
+            const [generationMetrics, setGenerationMetrics] = useState({ count: 0, time: 0 });
+            
+            // Billion Engine Settings
+            const [billionPipelineActive, setBillionPipelineActive] = useState(false);
+            const [billionTargetChunks, setBillionTargetChunks] = useState(10); // Each chunk = 1,000,000 units
+            const [billionProcessedChunks, setBillionProcessedChunks] = useState(0);
+            const [billionTotalGenerated, setBillionTotalGenerated] = useState(0);
+
+            // Validator Tool State
+            const [validatorInput, setValidatorInput] = useState('');
+            const [validationResult, setValidationResult] = useState(null);
+
+            // Clipboard and Download refs
+            const [copied, setCopied] = useState(false);
+            const workerRef = useRef(null);
+            const fullCollectionBlobRef = useRef([]);
+
+            // Create worker allocation object safely via Blob URI
+            useEffect(() => {
+                const blob = new Blob([document.getElementById('imei-worker').textContent], { type: 'text/javascript' });
+                workerRef.current = new Worker(URL.createObjectURL(blob));
+
+                return () => {
+                    if (workerRef.current) workerRef.current.terminate();
+                };
+            }, []);
+
+            // Primary non-freezing streaming trigger
+            const triggerGeneration = () => {
+                if (isWorkerActive || !workerRef.current) return;
+
+                setIsWorkerActive(true);
+                setWorkerProgress(0);
+                fullCollectionBlobRef.current = [];
+                setPreviewList([]);
+
+                const activeTac = selectedPreset.id === 'custom_tac' ? customTacInput : selectedTac;
+                const startTime = performance.now();
+
+                // Direct command dispatch to Background worker
+                workerRef.current.postMessage({
+                    action: 'generate',
+                    tac: activeTac.replace(/\D/g, '').padEnd(8, '0').substring(0, 8),
+                    quantity: genQuantity,
+                    method: genMethod,
+                    startSerial: startSerial,
+                    chunkSize: 50000 // Micro-batch processing boundary
+                });
+
+                workerRef.current.onmessage = (e) => {
+                    const { status, chunk, progress, isDone } = e.data;
+                    
+                    if (status === 'progress') {
+                        // Push to persistent local memory array for export file compilation
+                        fullCollectionBlobRef.current = fullCollectionBlobRef.current.concat(chunk);
+                        
+                        // Limit visual preview viewport arrays to avoid DOM bottlenecks/lag completely
+                        if (previewList.length < 50) {
+                            setPreviewList(prev => [...prev, ...chunk].slice(0, 50));
+                        }
+                        
+                        setWorkerProgress(Math.round(progress));
+
+                        if (isDone) {
+                            setIsWorkerActive(false);
+                            const endTime = performance.now();
+                            setGenerationMetrics({
+                                count: genQuantity,
+                                time: (endTime - startTime).toFixed(0)
+                            });
+                        }
+                    }
+                };
+            };
+
+            // Billion Scale Pipeline Loop Trigger (Memory Protected Streaming)
+            const runBillionPipeline = () => {
+                if (billionPipelineActive || !workerRef.current) return;
+                
+                setBillionPipelineActive(true);
+                setBillionProcessedChunks(0);
+                setBillionTotalGenerated(0);
+
+                let currentChunkIndex = 0;
+                const activeTac = selectedPreset.id === 'custom_tac' ? customTacInput : selectedTac;
+                const unitsPerChunk = 1000000; // Fixed 1 Million units chunk size configuration
+
+                const loopChunkProcessor = () => {
+                    if (currentChunkIndex >= billionTargetChunks) {
+                        setBillionPipelineActive(false);
+                        return;
+                    }
+
+                    workerRef.current.postMessage({
+                        action: 'generate',
+                        tac: activeTac.replace(/\D/g, '').padEnd(8, '0').substring(0, 8),
+                        quantity: unitsPerChunk,
+                        method: 'random',
+                        chunkSize: 100000
+                    });
+
+                    let chunkAccumulator = [];
+
+                    workerRef.current.onmessage = (e) => {
+                        const { chunk, isDone } = e.data;
+                        chunkAccumulator = chunkAccumulator.concat(chunk);
+
+                        if (isDone) {
+                            // Convert directly into instant browser local attachment downloads
+                            const txtContent = chunkAccumulator.join('\n');
+                            const blob = new Blob([txtContent], { type: 'text/plain' });
+                            const url = URL.createObjectURL(blob);
+                            const link = document.createElement('a');
+                            link.href = url;
+                            link.download = `ph_imei_billion_block_${currentChunkIndex + 1}.txt`;
+                            document.body.appendChild(link);
+                            link.click();
+                            document.body.removeChild(link);
+                            URL.revokeObjectURL(url);
+
+                            // Flush memory allocations and iterate pipeline counters
+                            chunkAccumulator = [];
+                            currentChunkIndex++;
+                            setBillionProcessedChunks(currentChunkIndex);
+                            setBillionTotalGenerated(prev => prev + unitsPerChunk);
+
+                            // Trigger next pipeline module loop iteration
+                            loopChunkProcessor();
+                        }
+                    };
+                };
+
+                loopChunkProcessor();
+            };
+
+            // Export Actions
+            const performDownload = () => {
+                if (fullCollectionBlobRef.current.length === 0) return;
+                
+                let fileString = '';
+                let ext = '.txt';
+                let mime = 'text/plain';
+
+                if (outputFormat === 'list') {
+                    fileString = fullCollectionBlobRef.current.join('\n');
+                } else if (outputFormat === 'csv') {
+                    fileString = "Index,IMEI\n" + fullCollectionBlobRef.current.map((im, i) => `${i+1},${im}`).join('\n');
+                    ext = '.csv';
+                    mime = 'text/csv';
+                } else if (outputFormat === 'json') {
+                    fileString = JSON.stringify(fullCollectionBlobRef.current, null, 2);
+                    ext = '.json';
+                    mime = 'application/json';
+                }
+
+                const blob = new Blob([fileString], { type: mime });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `imei_export_pool_${Date.now()}${ext}`;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+            };
+
+            const performClipboardCopy = () => {
+                if (fullCollectionBlobRef.current.length === 0) return;
+                const bufferText = fullCollectionBlobRef.current.slice(0, 10000).join('\n');
+                
+                const el = document.createElement('textarea');
+                el.value = bufferText;
+                document.body.appendChild(el);
+                el.select();
+                document.execCommand('copy');
+                document.body.removeChild(el);
+                
+                setCopied(true);
+                setTimeout(() => setCopied(false), 2000);
+            };
+
+            // Live Luhn Validator Analyzer Logics
+            const handleManualValidation = () => {
+                const clean = validatorInput.replace(/[^0-9]/g, '');
+                if (clean.length < 8) {
+                    setValidationResult({ valid: false, message: 'Invalid data lengths. Enter at least 8 digits.' });
+                    return;
+                }
+
+                const prefixTac = clean.substring(0, 8);
+                const match = TAC_DIRECTORY.find(d => d.tac === prefixTac) || { device: 'Unknown Global Hardware Module', platform: 'Global Range' };
+
+                let sum = 0;
+                for (let i = 0; i < 14; i++) {
+                    if (i >= clean.length) break;
+                    let d = parseInt(clean.charAt(i), 10);
+                    if (i % 2 !== 0) {
+                        d *= 2;
+                        if (d > 9) d -= 9;
+                    }
+                    sum += d;
+                }
+                const correctCd = (10 - (sum % 10)) % 10;
+                const parsedCd = clean.length >= 15 ? parseInt(clean.charAt(14), 10) : null;
+                const passesLuhn = parsedCd !== null ? (parsedCd === correctCd) : true;
+
+                setValidationResult({
+                    valid: passesLuhn,
+                    tac: prefixTac,
+                    device: match.device,
+                    platform: match.platform,
+                    computedCheckDigit: correctCd,
+                    providedCheckDigit: parsedCd
+                });
+            };
+
+            return (
+                <div class="flex-1 flex flex-col">
+                    {/* APP TOP PANEL BANNER */}
+                    <header class="bg-slate-900 border-b border-slate-800 px-6 py-4 backdrop-blur-md sticky top-0 z-50">
+                        <div class="max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-center gap-4">
+                            <div class="flex items-center space-x-3">
+                                <div class="w-10 h-10 rounded-xl bg-blue-600 flex items-center justify-center font-black text-xl text-white shadow-lg">Ω</div>
+                                <div>
+                                    <h1 class="text-xl font-black tracking-tight flex items-center gap-2">
+                                        <span>PH IMEI CORE PRO</span>
+                                        <span class="text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded-md font-bold uppercase">v2 WebWorker Architecture</span>
+                                    </h1>
+                                    <p class="text-xs text-slate-400">Zero-Freeze Threading & Multimillion Batch Pipeline Engine</p>
+                                </div>
+                            </div>
+                            
+                            {/* ACTIVE HARDWARE STATUS DECK */}
+                            <div class="flex gap-4 text-xs bg-slate-950 p-2.5 rounded-xl border border-slate-850">
+                                <div class="flex items-center space-x-2">
+                                    <span class={`w-2 h-2 rounded-full ${isWorkerActive || billionPipelineActive ? 'bg-amber-400 animate-pulse' : 'bg-emerald-500'}`}></span>
+                                    <span class="text-slate-400 font-medium">Worker Thread Core:</span>
+                                    <span class="mono font-bold text-slate-200">{isWorkerActive || billionPipelineActive ? 'COMPUTING' : 'READY/IDLE'}</span>
+                                </div>
+                            </div>
+                        </div>
+                    </header>
+
+                    {/* CENTRAL CONSOLE TABS NAVIGATION */}
+                    <nav class="bg-slate-900/60 border-b border-slate-850 px-6 py-2">
+                        <div class="max-w-7xl mx-auto flex space-x-2 overflow-x-auto">
+                            <button onClick={() => setActiveTab('generator')} class={`px-4 py-2 text-xs font-bold rounded-lg transition-all ${activeTab==='generator' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}`}>
+                                Standard Bulk Generator
+                            </button>
+                            <button onClick={() => setActiveTab('billion')} class={`px-4 py-2 text-xs font-bold rounded-lg transition-all ${activeTab==='billion' ? 'bg-purple-600 text-white shadow-lg shadow-purple-900/30' : 'text-slate-400 hover:text-white'}`}>
+                                ⚡ Billion-Scale Pipeline
+                            </button>
+                            <button onClick={() => setActiveTab('analyzer')} class={`px-4 py-2 text-xs font-bold rounded-lg transition-all ${activeTab==='analyzer' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}`}>
+                                Luhn Checksum Analyzer
+                            </button>
+                            <button onClick={() => setActiveTab('directory')} class={`px-4 py-2 text-xs font-bold rounded-lg transition-all ${activeTab==='directory' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}`}>
+                                PH TAC Directory
+                            </button>
+                        </div>
+                    </nav>
+
+                    {/* MAIN CONTENT CONTROL MATRIX */}
+                    <main class="max-w-7xl mx-auto w-full px-6 py-8 flex-1">
+                        
+                        {/* TAB 1: STANDARD GENERATOR GRID */}
+                        {activeTab === 'generator' && (
+                            <div class="grid grid-cols-1 lg:grid-cols-12 gap-8">
+                                {/* LEFT PARAMETER FORM (5 COLS) */}
+                                <div class="lg:col-span-5 space-y-6">
+                                    <div class="bg-slate-900 border border-slate-800 p-5 rounded-2xl space-y-4">
+                                        <h3 class="text-sm font-bold uppercase tracking-wider text-slate-400 flex items-center gap-2">
+                                            <span class="w-1.5 h-3 bg-blue-500 rounded-full"></span>
+                                            <span>Target Telecom Profiles</span>
+                                        </h3>
+                                        <div class="grid grid-cols-2 gap-2.5">
+                                            {DEVICE_PRESETS.map((preset) => (
+                                                <button 
+                                                    key={preset.id}
+                                                    onClick={() => {
+                                                        setSelectedPreset(preset);
+                                                        setSelectedTac(preset.defaultTacs[0]);
+                                                    }}
+                                                    class={`p-3 rounded-xl border text-left flex flex-col justify-between h-24 transition-all ${selectedPreset.id === preset.id ? 'bg-slate-800 border-blue-500 text-white ring-1 ring-blue-500' : 'bg-slate-950 border-slate-850 text-slate-400 hover:border-slate-700'}`}
+                                                >
+                                                    <span class="text-[10px] font-bold text-slate-500 block">{preset.brand}</span>
+                                                    <span class="text-xs font-extrabold text-slate-200 mt-auto leading-tight">{preset.name}</span>
+                                                </button>
+                                            ))}
+                                        </div>
+
+                                        {/* TAC PREFIX CONTROL SPECIFICATIONS */}
+                                        <div class="pt-2">
+                                            {selectedPreset.id !== 'custom_tac' ? (
+                                                <div class="space-y-1.5">
+                                                    <label class="text-[10px] font-bold uppercase tracking-wider text-slate-500">Carrier Hardware TAC Block Reference</label>
+                                                    <div class="flex gap-2">
+                                                        {selectedPreset.defaultTacs.map(t => (
+                                                            <button key={t} onClick={() => setSelectedTac(t)} class={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-all ${selectedTac === t ? 'bg-blue-600/10 border-blue-500 text-blue-400' : 'bg-slate-950 border-slate-850 text-slate-400'}`}>
+                                                                {t}
+                                                            </button>
+                                                        ))}
+                                                    </div>
+                                                </div>
+                                            ) : (
+                                                <div class="space-y-1.5">
+                                                    <label class="text-[10px] font-bold uppercase tracking-wider text-slate-500">Provide Custom 8-Digit TAC Block</label>
+                                                    <input type="text" maxLength="8" value={customTacInput} onChange={(e) => setCustomTacInput(e.target.value.replace(/\D/g,''))} class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 mono text-sm focus:outline-none focus:border-blue-500 text-slate-100 tracking-widest" />
+                                                </div>
+                                            )}
+                                        </div>
+                                    </div>
+
+                                    {/* GENERATION RUN QUANTITIES CARD */}
+                                    <div class="bg-slate-900 border border-slate-800 p-5 rounded-2xl space-y-4">
+                                        <h3 class="text-sm font-bold uppercase tracking-wider text-slate-400 flex items-center gap-2">
+                                            <span class="w-1.5 h-3 bg-blue-500 rounded-full"></span>
+                                            <span>Processing Engine Volume Setup</span>
+                                        </h3>
+                                        
+                                        <div class="space-y-1">
+                                            <div class="flex justify-between text-xs text-slate-400 font-bold">
+                                                <span>Batch Length Size:</span>
+                                                <span class="text-blue-400 font-mono">{genQuantity.toLocaleString()} Units</span>
+                                            </div>
+                                            <input type="range" min="100" max="500000" step="100" value={genQuantity} onChange={(e) => setGenQuantity(parseInt(e.target.value))} class="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-blue-500" />
+                                            <div class="grid grid-cols-4 gap-1.5 pt-1">
+                                                {[5000, 50000, 250000, 500000].map(v => (
+                                                    <button key={v} onClick={() => setGenQuantity(v)} class="bg-slate-950 hover:bg-slate-800 text-[10px] font-bold py-1 text-slate-400 rounded-md transition-all">
+                                                        {v >= 1000 ? `${v/1000}k` : v}
+                                                    </button>
+                                                ))}
+                                            </div>
+                                        </div>
+
+                                        {/* ALGORITHM RUN STRATEGY */}
+                                        <div class="grid grid-cols-2 gap-2 pt-1">
+                                            <button onClick={() => setGenMethod('random')} class={`p-2.5 text-xs font-bold rounded-xl border text-center transition-all ${genMethod==='random'?'bg-blue-600/10 border-blue-500 text-white':'bg-slate-950 border-slate-850 text-slate-500'}`}>
+                                                Random Loop SNR
+                                            </button>
+                                            <button onClick={() => setGenMethod('sequential')} class={`p-2.5 text-xs font-bold rounded-xl border text-center transition-all ${genMethod==='sequential'?'bg-blue-600/10 border-blue-500 text-white':'bg-slate-950 border-slate-850 text-slate-500'}`}>
+                                                Sequential SNR Matrix
+                                            </button>
+                                        </div>
+
+                                        {genMethod === 'sequential' && (
+                                            <div class="space-y-1.5">
+                                                <label class="text-[10px] font-bold uppercase tracking-wider text-slate-500">Starting Serial Block Pointer (6 Digits)</label>
+                                                <input type="text" maxLength="6" value={startSerial} onChange={(e)=>setStartSerial(e.target.value.replace(/\D/g,''))} class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2 text-xs font-mono text-slate-200" />
+                                            </div>
+                                        )}
+
+                                        {/* TRIGGER BUTTON BLOCK */}
+                                        <button onClick={triggerGeneration} disabled={isWorkerActive} class="w-full bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 text-white font-extrabold text-sm py-3.5 rounded-xl transition-all flex items-center justify-center space-x-2">
+                                            {isWorkerActive ? (
+                                                <span class="flex items-center gap-2">
+                                                    <span class="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                                                    <span>Streaming Worker: {workerProgress}%</span>
+                                                </span>
+                                            ) : (
+                                                <span>Initialize Worker Thread Execution</span>
+                                            )}
+                                        </button>
+                                    </div>
+                                </div>
+
+                                {/* RIGHT REALTIME PREVIEW STREAM AND DOWNLOADS CONTROL DECK (7 COLS) */}
+                                <div class="lg:col-span-7 flex flex-col h-full space-y-4">
+                                    <div class="bg-slate-900 border border-slate-800 p-5 rounded-2xl flex-1 flex flex-col min-h-[480px]">
+                                        <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-4">
+                                            <div>
+                                                <h3 class="text-sm font-bold uppercase tracking-wider text-slate-300">Fast Data View Shield (Top 50 Records Previewed)</h3>
+                                                <p class="text-xs text-slate-500">Background thread generated pool. Interface memory-protected against layout lag.</p>
+                                            </div>
+                                            <div class="flex items-center bg-slate-950 border border-slate-850 p-1 rounded-lg text-xs font-bold">
+                                                {['list','csv','json'].map(f => (
+                                                    <button key={f} onClick={()=>setOutputFormat(f)} class={`px-2.5 py-1 uppercase rounded-md transition-all ${outputFormat===f?'bg-slate-800 text-blue-400':'text-slate-500'}`}>{f}</button>
+                                                ))}
+                                            </div>
+                                        </div>
+
+                                        {/* SCREEN DISPLAY */}
+                                        <div class="bg-slate-950 border border-slate-850 rounded-xl p-4 flex-1 overflow-y-auto max-h-[400px] mono text-xs leading-relaxed text-slate-400 select-all">
+                                            {previewList.length === 0 ? (
+                                                <div class="h-full flex flex-col items-center justify-center text-slate-600 text-center">
+                                                    <i data-lucide="terminal" class="w-8 h-8 mb-2 opacity-40"></i>
+                                                    <p>Thread console stream empty. Click launch parameter above to load rows instantly.</p>
+                                                </div>
+                                            ) : (
+                                                <div class="space-y-1">
+                                                    {previewList.map((im, idx) => (
+                                                        <div key={idx} class="hover:bg-slate-900/60 p-1 rounded flex justify-between group">
+                                                            <span>
+                                                                <span class="text-slate-600 mr-2">[{idx+1}]</span>
+                                                                <span class="text-blue-400 font-semibold">{im.substring(0,8)}</span>
+                                                                <span class="text-slate-200">{im.substring(8,14)}</span>
+                                                                <span class="text-emerald-400 font-bold">{im.charAt(14)}</span>
+                                                            </span>
+                                                            <span class="text-[9px] text-slate-600 font-bold uppercase opacity-0 group-hover:opacity-100 transition-opacity">Passes Luhn</span>
+                                                        </div>
+                                                    ))}
+                                                    {genQuantity > 50 && (
+                                                        <div class="text-slate-500 pt-2 text-center border-t border-slate-900 font-sans font-medium italic">
+                                                            ... Virtual rendering clipped block. Total of {genQuantity.toLocaleString()} records held inside memory buffer stack, ready for instant export file generation.
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            )}
+                                        </div>
+
+                                        {/* PERFORMANCE SUMMARY BLOCK METRICS */}
+                                        <div class="mt-4 pt-4 border-t border-slate-850 grid grid-cols-1 sm:grid-cols-3 gap-4 items-center">
+                                            <div class="text-xs">
+                                                <span class="text-slate-500 block">Telemetry Clock Rate:</span>
+                                                <span class="text-slate-300 font-semibold">Processed <strong class="text-blue-400 font-mono">{generationMetrics.count.toLocaleString()}</strong> rows in <strong class="text-emerald-400 font-mono">{generationMetrics.time} ms</strong></span>
+                                            </div>
+                                            <button onClick={performClipboardCopy} disabled={previewList.length===0} class="bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-bold text-xs py-2.5 px-4 rounded-xl text-slate-300 transition-all flex items-center justify-center gap-2">
+                                                <i data-lucide="copy" class="w-3.5 h-3.5"></i>
+                                                <span>{copied ? 'Copied Buffer!' : 'Copy Preview'}</span>
+                                            </button>
+                                            <button onClick={performDownload} disabled={previewList.length===0} class="bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white font-extrabold text-xs py-2.5 px-4 rounded-xl transition-all flex items-center justify-center gap-2">
+                                                <i data-lucide="download" class="w-3.5 h-3.5"></i>
+                                                <span>Export Full Collection</span>
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
+                        {/* TAB 2: BILLION SCALE SEAMLESS ENGINE PIPELINE */}
+                        {activeTab === 'billion' && (
+                            <div class="max-w-3xl mx-auto space-y-6">
+                                <div class="bg-gradient-to-r from-purple-900/40 to-slate-900 border border-purple-500/30 p-6 rounded-2xl shadow-xl">
+                                    <div class="flex items-center space-x-3 mb-2">
+                                        <div class="w-8 h-8 rounded-lg bg-purple-600 flex items-center justify-center text-white"><i data-lucide="zap" class="w-4 h-4"></i></div>
+                                        <h2 class="text-lg font-black text-white">HyperStream Billion Pipeline Engine (Anti-Crash Architecture)</h2>
+                                    </div>
+                                    <p class="text-xs text-slate-400 leading-relaxed">
+                                        Generating billions of rows at once inside a standard browser will crash its internal tab structure due to raw JavaScript String Heap size limits (~2GB). 
+                                        Our architecture circumvents this constraint through **Stream-Chunking Frameworks**. It iterates background workers to assemble, download, and flush blocks of **1,000,000 units** progressively.
+                                    </p>
+                                </div>
+
+                                <div class="bg-slate-900 border border-slate-800 p-6 rounded-2xl space-y-6">
+                                    <div class="space-y-2">
+                                        <label class="text-xs font-bold text-slate-400 uppercase tracking-wider block">Set Targeting Size Stream Volume:</label>
+                                        <div class="grid grid-cols-3 gap-3">
+                                            <button onClick={()=>setBillionTargetChunks(10)} class={`p-4 rounded-xl border text-left transition-all ${billionTargetChunks===10?'border-purple-500 bg-purple-950/20 text-white':'border-slate-800 bg-slate-950 text-slate-400'}`}>
+                                                <span class="font-black text-lg block text-purple-400">10 Million</span>
+                                                <span class="text-[10px] text-slate-500">10 Text Chunks x 1M rows</span>
+                                            </button>
+                                            <button onClick={()=>setBillionTargetChunks(100)} class={`p-4 rounded-xl border text-left transition-all ${billionTargetChunks===100?'border-purple-500 bg-purple-950/20 text-white':'border-slate-800 bg-slate-950 text-slate-400'}`}>
+                                                <span class="font-black text-lg block text-purple-400">100 Million</span>
+                                                <span class="text-[10px] text-slate-500">100 Text Chunks x 1M rows</span>
+                                            </button>
+                                            <button onClick={()=>setBillionTargetChunks(1000)} class={`p-4 rounded-xl border text-left transition-all ${billionTargetChunks===1000?'border-purple-500 bg-purple-950/20 text-white':'border-slate-800 bg-slate-950 text-slate-400'}`}>
+                                                <span class="font-black text-lg block text-purple-400">1 Billion</span>
+                                                <span class="text-[10px] text-slate-500">1,000 Text Chunks x 1M rows</span>
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    {/* PIPELINE TELEMETRY PROGRESS METERS */}
+                                    {(billionPipelineActive || billionProcessedChunks > 0) && (
+                                        <div class="bg-slate-950 border border-slate-850 p-4 rounded-xl space-y-4">
+                                            <div class="flex justify-between items-center text-xs font-bold">
+                                                <span class="text-purple-400 tracking-wider uppercase">Active Pipeline Processing Status:</span>
+                                                <span class="mono text-slate-300">{billionProcessedChunks} / {billionTargetChunks} Files Downloaded</span>
+                                            </div>
+                                            <div class="w-full h-3 bg-slate-800 rounded-full overflow-hidden">
+                                                <div style={{width: `${(billionProcessedChunks/billionTargetChunks)*100}%`}} class="h-full bg-gradient-to-r from-purple-600 to-indigo-500 transition-all duration-300"></div>
+                                            </div>
+                                            <div class="grid grid-cols-2 gap-4 text-xs">
+                                                <div>
+                                                    <span class="text-slate-500 block">Total Streamed Clean Passes:</span>
+                                                    <span class="text-slate-200 font-extrabold text-sm font-mono">{billionTotalGenerated.toLocaleString()} IMEIs</span>
+                                                </div>
+                                                <div class="text-right">
+                                                    <span class="text-slate-500 block">System Memory Heap Flush:</span>
+                                                    <span class="text-emerald-400 font-bold">STABLE / SAFE (AUTOMATIC)</span>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    {/* TRIGGER ENGINE PIPELINE RUN */}
+                                    <button onClick={runBillionPipeline} disabled={billionPipelineActive} class="w-full bg-purple-600 hover:bg-purple-500 disabled:bg-slate-800 font-black tracking-wide py-4 rounded-xl text-white transition-all text-sm flex items-center justify-center space-x-2 shadow-lg shadow-purple-950">
+                                        {billionPipelineActive ? (
+                                            <span class="flex items-center gap-2">
+                                                <span class="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                                                <span>Pipeline Streaming & Downloading Chunks Continuously...</span>
+                                            </span>
+                                        ) : (
+                                            <span>Initialize Massive Billion-Scale Pipeline Sequence</span>
+                                        )}
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+
+                        {/* TAB 3: IMEI ANALYZER VALIDATOR */}
+                        {activeTab === 'analyzer' && (
+                            <div class="max-w-2xl mx-auto space-y-6">
+                                <div class="bg-slate-900 border border-slate-800 p-6 rounded-2xl space-y-4">
+                                    <h3 class="text-md font-bold text-white flex items-center gap-2">
+                                        <i data-lucide="shield-check" class="text-blue-400 w-5 h-5"></i>
+                                        <span>Luhn Algorithm Math & Brand Checksum Inspector</span>
+                                    </h3>
+                                    <p class="text-xs text-slate-400">Validate manually generated string rows or test carrier TAC prefixes to identify device hardware specs.</p>
+                                    
+                                    <div class="flex gap-2">
+                                        <input type="text" value={validatorInput} onChange={(e)=>setValidatorInput(e.target.value)} placeholder="Paste 15-digit IMEI or 8-digit TAC prefix block..." class="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 tracking-wider text-sm mono text-slate-200 focus:outline-none focus:border-blue-500" />
+                                        <button onClick={handleManualValidation} class="bg-blue-600 hover:bg-blue-500 text-white px-5 rounded-xl font-bold text-xs transition-all">Analyze String</button>
+                                    </div>
+                                </div>
+
+                                {validationResult && (
+                                    <div class="bg-slate-900 border border-slate-800 p-6 rounded-2xl space-y-4">
+                                        <div class="flex justify-between items-center pb-2 border-b border-slate-800">
+                                            <span class="text-xs font-bold text-slate-500 uppercase">Analysis Evaluation Breakdown</span>
+                                            <span class={`text-xs font-bold px-3 py-0.5 rounded-full ${validationResult.valid ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-red-500/10 text-red-400 border border-red-500/20'}`}>
+                                                {validationResult.valid ? 'CHECKSUM VERIFIED PASS' : 'CHECKSUM FAILURE'}
+                                            </span>
+                                        </div>
+
+                                        <div class="grid grid-cols-2 gap-4 text-xs">
+                                            <div>
+                                                <span class="text-slate-500 block">Parsed TAC Reference:</span>
+                                                <span class="font-bold text-slate-200 font-mono text-sm">{validationResult.tac}</span>
+                                            </div>
+                                            <div>
+                                                <span class="text-slate-500 block">Identified Hardware Variant:</span>
+                                                <span class="font-bold text-blue-400 text-sm">{validationResult.device}</span>
+                                            </div>
+                                            <div>
+                                                <span class="text-slate-500 block">Expected Algorithm CheckDigit:</span>
+                                                <span class="font-bold text-emerald-400 font-mono text-sm">{validationResult.computedCheckDigit}</span>
+                                            </div>
+                                            <div>
+                                                <span class="text-slate-500 block">Provided CheckDigit:</span>
+                                                <span class="font-bold text-slate-300 font-mono text-sm">{validationResult.providedCheckDigit !== null ? validationResult.providedCheckDigit : 'N/A (TAC Mode)'}</span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        {/* TAB 4: TAC REFERENCE MATRIX */}
+                        {activeTab === 'directory' && (
+                            <div class="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
+                                <div class="p-5 bg-slate-950/40 border-b border-slate-850">
+                                    <h3 class="text-sm font-bold text-white uppercase tracking-wider">PH Hardware Allocation Directory Master</h3>
+                                    <p class="text-xs text-slate-500">Verified factory hardware codes frequently allocated by telecom carriers inside the Philippines region.</p>
+                                </div>
+                                <div class="overflow-x-auto">
+                                    <table class="w-full text-left text-xs text-slate-300 border-collapse">
+                                        <thead class="bg-slate-950 text-slate-500 font-bold uppercase tracking-wider text-[10px] border-b border-slate-850">
+                                            <tr>
+                                                <th class="px-6 py-3.5">TAC Code Block</th>
+                                                <th class="px-6 py-3.5">Target Router Architecture Variant</th>
+                                                <th class="px-6 py-3.5">Network Band Spec Group</th>
+                                                <th class="px-6 py-3.5 text-right">Actions</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody class="divide-y divide-slate-850">
+                                            {TAC_DIRECTORY.map((r, i) => (
+                                                <tr key={i} class="hover:bg-slate-850/30 transition-colors">
+                                                    <td class="px-6 py-4 font-mono font-bold text-blue-400 tracking-widest text-sm">{r.tac}</td>
+                                                    <td class="px-6 py-4 font-extrabold text-slate-200">{r.device}</td>
+                                                    <td class="px-6 py-4"><span class="px-2 py-0.5 rounded bg-slate-950 border border-slate-800 font-medium text-slate-400">{r.platform}</span></td>
+                                                    <td class="px-6 py-4 text-right">
+                                                        <button onClick={() => {
+                                                            setCustomTacInput(r.tac);
+                                                            setSelectedPreset(DEVICE_PRESETS.find(p=>p.id==='custom_tac'));
+                                                            setActiveTab('generator');
+                                                        }} class="px-3 py-1 bg-blue-600/10 hover:bg-blue-600 text-blue-400 hover:text-white border border-blue-500/20 rounded-md font-bold transition-all">Load in Console</button>
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        )}
+
+                    </main>
+
+                    {/* APP FOOTER SYSTEM LABELS */}
+                    <footer class="bg-slate-950 border-t border-slate-900 py-6 px-6 text-center text-xs text-slate-600">
+                        <div class="max-w-7xl mx-auto flex flex-col sm:flex-row justify-between items-center gap-4">
+                            <p>&copy; PH IMEI Core Frameworks. Engineered for multi-carrier hardware deployment metrics testing sequences.</p>
+                            <p class="font-mono text-[11px] text-slate-700">Client UI Pipeline Thread: Operational</p>
+                        </div>
+                    </footer>
+                </div>
+            );
+        }
+
+        const container = document.getElementById('root');
+        const root = ReactDOM.createRoot(container);
+        root.render(<App />);
+
+        setTimeout(() => {
+            if (window.lucide) window.lucide.createIcons();
+        }, 1000);
+    </script>
+</body>
+</html>
